@@ -1,245 +1,427 @@
-﻿using RJCP.IO.Ports;
-using System.Text.RegularExpressions;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using CameraApp.ViewModels;
+using ximc;
+using static ximc.API;
+using Vlsu.Gb1242;
 
-namespace SerialPortDemo
+
+public interface Command
 {
+    public void Execute();
+}
 
-  
-    class EngineController
+public class Move : Command
+{
+    private Position Shift;
+    private Action<Position> execute;
+
+    public Move(Position s, Action<Position> e)
     {
-        public static SerialPortStream SCPort = null;           // COM-порт
-        public static string StrReceiver = "";                  // Буфер приёма
-        private static bool BlnBusy;                            // Контроллер занят
-        public static bool BlnReadCom;                          // Команда завершена
-        public static bool BlnStopCommand;                      // Остановить выполнение
-        public static bool BlnConnect = false;                  // Флаг подключения
-        private static bool BlnSet;                             // Команда set/inquiry
-        private static double DblPulseEqui;                     // Пульсовый эквивалент
-        private static short sSpeed;                            // Скорость
-        private static long lCurrStep;                          // Текущие шаги
-        private static double dCurrPosi;                        // Текущая позиция
+        Shift = s;
+        execute = e;
+    }
 
-        public EngineController(string portName) {
+    public void Execute()
+    {
+        execute(Shift);
+    }
+}
 
-            SCPort = new SerialPortStream();
+public class MoveTo : Command
+{
+    private Position Position;
+    private Action<Position> execute;
 
-            if (string.IsNullOrEmpty(portName)) throw new InvalidOperationException($"Наименование порта пусто {portName}");
+    public MoveTo(Position d, Action<Position> e)
+    {
+        Position = d;
+        execute = e;
+    }
 
-            ConnectPort(portName);
+    public void Execute()
+    {
+        execute(Position);
+    }
+}
 
-            if (!BlnConnect) throw new InvalidOperationException($"Не удалось подключиться к порту {portName}");
+public class SetZero : Command
+{
+    private Action execute;
 
-        }
-        private void ConnectPort(string portName) 
+    public SetZero(Action e)
+    {
+        execute = e;
+    }
+
+    public void Execute()
+    {
+        execute();
+    }
+}
+
+public class PowerOff : Command
+{
+    private Action execute;
+
+    public PowerOff(Action e)
+    {
+        execute = e;
+    }
+
+    public void Execute()
+    {
+        execute();
+    }
+}
+
+
+public sealed class EngineControllerXims : IDisposable
+{
+    private int _device = -1;
+    private bool _disposed;
+
+    private int d_serial;
+    private readonly ILogger _logger;
+
+    private Command _command = null;
+    private Position curPosition;
+    private long curEncPosition = 0;
+    private long encPositionShift = 0;
+
+    private Queue<Position> _previosPositions = new Queue<Position>();
+
+    private Thread? controllerThread;
+
+    private SemaphoreSlim _commandSlot = new SemaphoreSlim(1, 1);
+
+    [ModuleInitializer]
+    public static void InitializeNativeLibs()
+    {
+        var path = AppDomain.CurrentDomain.BaseDirectory;
+        if (OperatingSystem.IsLinux())
         {
-            if (SCPort.IsOpen) SCPort.Close();
-
-
-            SCPort.PortName = portName;
-            SCPort.BaudRate = 9600;
-            SCPort.DataBits = 8;
-            SCPort.Parity = Parity.None;
-            SCPort.StopBits = StopBits.One;
-            SCPort.ReadBufferSize = 2048;
-            SCPort.WriteBufferSize = 1024;
-            SCPort.DtrEnable = true;
-            SCPort.Handshake = Handshake.None;
-            SCPort.ReceivedBytesThreshold = 1;
-            SCPort.RtsEnable = false;
-
-            SCPort.DataReceived += SCPort_DataReceived;
-
             try
             {
-                SCPort.Open();
-                if (SCPort.IsOpen)
-                {
-                    StrReceiver = "";
-                    BlnBusy = true;
-                    BlnSet = false;
-
-                    SendCommand("?R\r");
-                    Delay(1000);
-
-                    BlnBusy = false;
-
-                    if (StrReceiver.Contains("OK"))
-                    {
-                        BlnConnect = true;
-                        Console.WriteLine("Connected Successfully");
-                    }
-                    else
-                    {
-                        BlnConnect = false;
-                        Console.WriteLine("Failed to connect");
-                    }
-                }
+                NativeLibrary.Load(Path.Combine(path, "runtimes/linux-x64/native/libbindy.so"));
+                NativeLibrary.Load(Path.Combine(path, "runtimes/linux-x64/native/libxiwrapper.so"));
+                NativeLibrary.Load(Path.Combine(path, "runtimes/linux-x64/native/libximc.so"));
             }
             catch (Exception ex)
             {
-                BlnConnect = false;
-                Console.WriteLine($"Connection error: {ex.Message}");
+                throw new InvalidOperationException("Can't preload XIMC native libraries.", ex);
             }
         }
-
-        private void SCPort_DataReceived(object sender, SerialDataReceivedEventArgs e)
+        else if (OperatingSystem.IsWindows())
         {
             try
             {
-                string sCurString = SCPort.ReadExisting();
-                if (!string.IsNullOrEmpty(sCurString))
-                    StrReceiver += sCurString;
-
-                if (BlnSet)
-                {
-                    if (StrReceiver.EndsWith("OK\n") || StrReceiver.EndsWith("ERR1\n") || StrReceiver.EndsWith("ERR5\n"))
-                        BlnReadCom = true;
-                }
-                else
-                {
-                    if (StrReceiver.EndsWith("\n"))
-                        BlnReadCom = true;
-                }
+                NativeLibrary.Load(Path.Combine(path, "runtimes/win-x64/native/bindy.dll"));
+                NativeLibrary.Load(Path.Combine(path, "runtimes/win-x64/native/xiwrapper.dll"));
+                NativeLibrary.Load(Path.Combine(path, "runtimes/win-x64/native/libximc.dll"));
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Failed to receive data: {ex.Message}");
+                throw new InvalidOperationException("Can't preload XIMC native libraries.", ex);
             }
         }
+        else throw new NotSupportedException("XIMC is not supported for current OS.");
+    }
 
-        public static void ClosePort()
-        {
-            if (SCPort.IsOpen) SCPort.Close();
-        }
+    public EngineControllerXims(
+        int DeviceSerialNumber = 0, ILogger logger = null)
+    {
+        d_serial = DeviceSerialNumber;
+        _logger = logger;
 
-        private void SendCommand(string CommandString)
+        IntPtr enumPtr = enumerate_devices((int)Flags.ENUMERATE_PROBE, null);
+        try
         {
-            if (SCPort.IsOpen)
+            int count = get_device_count(enumPtr);
+            _logger.Log($"Найдено устройств: {count}.");
+
+            if (count <= 0)
+                throw new InvalidOperationException("XIMC: устройства не найдены.");
+
+            string? devName = null;
+
+            for (int i = 0; i < count; i++)
             {
-                SCPort.Write(CommandString);
-                SCPort.DiscardOutBuffer();
-            }
-        }
+                get_enumerate_device_serial(enumPtr, i, out uint serial);
 
-        private void Delay(int milliSecond = 500)
-        {
-            BlnReadCom = false;
-            BlnStopCommand = false;
-            int start = Environment.TickCount;
-            while (Math.Abs(Environment.TickCount - start) < milliSecond)
+                _logger.Log($"Серийный номер: {serial}.");
+
+                if (serial == DeviceSerialNumber)
+                {
+                    devName = get_device_name(enumPtr, i);
+                    break;
+                }
+            }
+
+            if (devName == null)
             {
-                if (BlnReadCom) { BlnReadCom = false; return; }
-                if (BlnStopCommand) return;
+                _logger.Log($"Неверный серийный номер: {DeviceSerialNumber}.");
+                throw new InvalidOperationException($"Cant connect to XIMC device with sn: {DeviceSerialNumber}");
             }
-        }
 
-        public void SetSpeed()
-        {
-            Console.Write("Enter new speed (0-255): ");
-            sSpeed = Convert.ToInt16(Console.ReadLine());
-            if (sSpeed < 0 || sSpeed > 255)
+            _device = open_device(devName!);
+
+            if (_device <= 0)
+                throw new InvalidOperationException($"XIMC: ошибка открытия устройства: {devName}");
+
+            if (get_device_information(_device, out device_information_t di) == Result.ok)
+                _logger.Log($"Устройство подключено device={_device}, {di.Manufacturer} {di.ProductDescription}.");
+
+            set_logging_callback(LoggingCallback, IntPtr.Zero);
+
+            engine_settings_t settings;
+
+            get_engine_settings(_device, out settings);
+
+            settings.MicrostepMode = 9;
+
+            Result res = set_engine_settings(_device, ref settings);
+
+            if (res != Result.ok)
             {
-                Console.WriteLine("Speed must be 0-255");
-                return;
-            }
-            if (BlnBusy)
-            {
-                Console.WriteLine("Connection is busy, please wait.");
-                return;
+                _logger.Log($"Ошибка set_engine_settings: {res}.");
             }
 
-            StrReceiver = "";
-            BlnBusy = true;
-            BlnSet = true;
-            SendCommand("V" + sSpeed + "\r");
-            Delay(100);
-            BlnBusy = false;
+            get_engine_settings(_device, out settings);
 
-            StrReceiver = "";
-            BlnBusy = true;
-            BlnSet = false;
-            SendCommand("?V\r");
-            Delay(100);
-            BlnBusy = false;
+            _logger.Log($"Установлен MicrostepMode={settings.MicrostepMode}.");
 
-            if (!string.IsNullOrEmpty(StrReceiver))
-            {
-                sSpeed = Convert.ToInt16(Regex.Replace(StrReceiver, @"[^0-9]+", ""));
-                Console.WriteLine($"Current speed: {sSpeed}");
-            }
+            controllerThread = new Thread(controllerMethod);
+            controllerThread.IsBackground = true;
+            controllerThread.Start();
         }
-
-        public void GetPulseEquivalent()
+        catch (Exception ex)
         {
-            Console.Write("Enter numerator: ");
-            double num = Convert.ToDouble(Console.ReadLine());
-            Console.Write("Enter denominator 1: ");
-            double den1 = Convert.ToDouble(Console.ReadLine());
-            Console.Write("Enter denominator 2: ");
-            double den2 = Convert.ToDouble(Console.ReadLine());
-
-            DblPulseEqui = Math.Round(num / (den1 * den2), 5);
-            Console.WriteLine($"Pulse equivalent: {DblPulseEqui}");
+            _logger.LogError($"Ошибка инициализации: {ex.Message}.");
+            throw;
         }
-
-        public void MoveXAxis()
+        finally
         {
-            Console.Write("Enter target position: ");
-            long target = Convert.ToInt64(Console.ReadLine());
-            long lStep = Convert.ToInt64((target - dCurrPosi) / DblPulseEqui);
-            string s = lStep > 0 ? "+" + lStep : lStep.ToString();
-
-            StrReceiver = "";
-            BlnBusy = true;
-            BlnSet = true;
-            SendCommand("X" + s + "\r");
-            Delay(100);
-            BlnBusy = false;
-
-            GetCurrentPosition();
-        }
-
-        public void GetCurrentPosition()
-        {
-            StrReceiver = "";
-            BlnBusy = true;
-            BlnSet = false;
-            SendCommand("?X\r");
-            Delay(100);
-            BlnBusy = false;
-
-            if (!string.IsNullOrEmpty(StrReceiver))
-            {
-                lCurrStep = StrReceiver.Substring(5, 1) == "-" ?
-                    -Convert.ToInt64(Regex.Replace(StrReceiver, @"[^0-9]+", "")) :
-                    Convert.ToInt64(Regex.Replace(StrReceiver, @"[^0-9]+", ""));
-                dCurrPosi = lCurrStep * DblPulseEqui;
-                Console.WriteLine($"Current position: {dCurrPosi}");
-            }
-        }
-
-        public void ReturnToOrigin()
-        {
-            StrReceiver = "";
-            BlnBusy = true;
-            BlnSet = true;
-            SendCommand("HX0\r");
-            Delay(1000);
-            BlnBusy = false;
-
-            GetCurrentPosition();
-        }
-
-        public void StopMoving()
-        {
-            StrReceiver = "";
-            BlnBusy = true;
-            BlnSet = true;
-            SendCommand("S\r");
-            Delay(100);
-            BlnStopCommand = true;
-            BlnBusy = false;
-            Console.WriteLine("Movement stopped.");
+            free_enumerate_devices(enumPtr);
         }
     }
+
+    private void controllerMethod()
+    {
+        while (!_disposed)
+        {
+            var cmd = Interlocked.Exchange(ref _command, null);
+            if (cmd != null)
+            {
+                cmd.Execute();
+                _commandSlot.Release();
+            }
+            else
+            {
+                curPosition = _getPosition(out curEncPosition);
+
+                if (_previosPositions.Count > 250)
+                {
+                    _previosPositions.Dequeue();
+                }
+
+                _previosPositions.Enqueue(curPosition);
+            }
+        }
+    }
+
+    private void EnsureConnected()
+    {
+        if (_device <= 0)
+            throw new InvalidOperationException("XIMC: устройство не открыто.");
+    }
+
+    private Position _getPosition(out long encPosition)
+    {
+        EnsureConnected();
+        var res = get_status(_device, out status_t status);
+        if (res != Result.ok)
+            throw new InvalidOperationException($"XIMC: get_status: {res}");
+        Position position = new Position(status.CurPosition, status.uCurPosition);
+        encPosition = status.EncPosition;
+        if (status.CurSpeed == 0 && status.uCurSpeed == 0)
+        {
+            var curPosInEncSteps = status.CurPosition * 256/8 + status.uCurPosition/8;
+            var newEncPositionShift = curPosInEncSteps - encPosition;
+            if (encPositionShift != newEncPositionShift)
+            {
+                encPositionShift = newEncPositionShift;
+                _logger.Log($"encPositionShift={newEncPositionShift}");
+            }
+        }
+        else if (encPositionShift > 0)
+        {
+            var curPosInEncSteps = status.EncPosition + encPositionShift;
+            var positionSteps = curPosInEncSteps * 8 / 256;
+            var uPositionSteps = curPosInEncSteps * 8 % 256;
+            position = new Position((int)positionSteps, (int)uPositionSteps);
+        }
+        return position;
+    }
+
+    public Position GetPosition()
+    {
+        return curPosition;
+    }
+
+    public Position GetPosition(out long encPosition)
+    {
+        encPosition = curEncPosition;
+        return curPosition;
+    }
+
+    public Position GetPreviosPosition()
+    {
+        return _previosPositions.Dequeue();
+    }
+
+    private void _setZero()
+    {
+        EnsureConnected();
+        var res = command_zero(_device);
+        if (res != Result.ok)
+            throw new InvalidOperationException($"XIMC: command_zero: {res}");
+        _logger.Log("Установлена нулевая позиция.");
+    }
+
+    public void SetZero()
+    {
+        _commandSlot.Wait();
+        Interlocked.Exchange(ref _command, new SetZero(this._setZero));
+    }
+
+    public async Task SetZeroAsync()
+    {
+        await _commandSlot.WaitAsync();
+        Interlocked.Exchange(ref _command, new SetZero(this._setZero));
+    }
+
+    private void _move(Position shift)
+    {
+        EnsureConnected();
+        _logger.Log($"Move shift={shift.position}, {shift.uposition}.");
+        var res = command_movr(_device, shift.position, shift.uposition);
+        if (res != Result.ok)
+            throw new InvalidOperationException($"XIMC: command_move: {res}");
+    }
+
+    public void Move(Position shift)
+    {
+        _commandSlot.Wait();
+        Interlocked.Exchange(ref _command, new Move(shift, this._move));
+    }
+
+    public async Task MoveAsync(Position shift)
+    {
+        await _commandSlot.WaitAsync();
+        Interlocked.Exchange(ref _command, new Move(shift, this._move));
+    }
+
+    private void _moveTo(Position position)
+    {
+        EnsureConnected();
+        _logger.Log($"MoveTo pos={position.position}, upos={position.uposition}.");
+        position.Perevod();
+        var res = command_move(_device, position.position, position.uposition);
+        if (res != Result.ok)
+            throw new InvalidOperationException($"XIMC: command_move: {res}");
+    }
+
+    public void MoveTo(Position position)
+    {
+        _commandSlot.Wait();
+        Interlocked.Exchange(ref _command, new Move(position, this._moveTo));
+    }
+
+    public async Task MoveToAsync(Position position)
+    {
+        await _commandSlot.WaitAsync();
+        Interlocked.Exchange(ref _command, new Move(position, this._moveTo));
+    }
+
+    public void MoveToZero()
+    {
+        Position position = new Position(0, 0);
+        MoveTo(position);
+    }
+
+    private void _powerOff()
+    {
+        EnsureConnected();
+        var res = command_power_off(_device);
+        if (res != Result.ok)
+            throw new InvalidOperationException($"XIMC: power_off: {res}");
+        _logger.Log("Питание выключено");
+    }
+
+    public void PowerOff()
+    {
+        _commandSlot.Wait();
+        Interlocked.Exchange(ref _command, new PowerOff(this._powerOff));
+    }
+
+    public async Task PowerOffAsync()
+    {
+        await _commandSlot.WaitAsync();
+        Interlocked.Exchange(ref _command, new PowerOff(this._powerOff));
+    }
+
+    private void WaitStop(int timeout = 5000)
+    {
+        EnsureConnected();
+        var res = command_wait_for_stop(_device, timeout);
+        if (res != Result.ok)
+            throw new InvalidOperationException($"XIMC: wait_for_stop: {res}");
+        _logger.Log("Достигнут останов.");
+    }
+
+    private static void LoggingCallback(LogLevel level, string message, IntPtr data)
+    {
+        // Можно оставить пустым, или при желании прокинуть наружу через GCHandle.
+        // В большинстве случаев своих _log хватает.
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+
+        if (controllerThread?.IsAlive == true)
+        {
+            _disposed = true;
+            controllerThread.Join();
+        }
+
+
+        try
+        {
+            if (_device > 0)
+            {
+                set_logging_callback(null, IntPtr.Zero);
+                close_device(ref _device);
+                _device = -1;
+                _logger.Log("Устройство закрыто.");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError($"Ошибка dispose: {ex.Message}");
+        }
+        finally
+        {
+            _disposed = true;
+            GC.SuppressFinalize(this);
+        }
+    }
+
+    ~EngineControllerXims() => Dispose();
 }
